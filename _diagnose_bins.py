@@ -3,6 +3,8 @@ import re
 import requests
 
 BASE = "https://lewisham.gov.uk"
+RESULT_PAGE_URL = f"{BASE}/myservices/recycling-and-rubbish/your-bins/collection/find-your-collection-day-result"
+DATA_ITEM = "{23423835-d2a6-41b1-9637-29e5e8cc2df7}"
 
 POSTCODE = os.environ["BIN_POSTCODE"]
 ADDRESS_MATCH = os.environ["BIN_ADDRESS_MATCH"]
@@ -26,52 +28,24 @@ def redact(text):
 session = requests.Session()
 session.headers.update(HEADERS)
 
-PAGE_CANDIDATES = [
-    "/myservices/recycling-and-rubbish/your-bins/collection/find-your-collection-day-result",
-    "/myservices/recycling-and-rubbish/your-bins/collection/find-your-collection-day",
-    "/myservices/recycling-and-rubbish",
-    "/myservices/recycling-and-rubbish/your-bins/bin-collection-days",
-    "/myservices/recycling-and-rubbish/food-waste-recycling",
+r1 = session.post(f"{BASE}/api/AddressFinder", params={"postcodeOrStreet": POSTCODE, "national": "False"}, timeout=20)
+addresses = r1.json()
+matches = [
+    a for a in addresses
+    if a.get("Title", "").strip().lower().startswith(HOUSE_NUMBER.lower() + ",")
+    and STREET_NAME.lower() in a.get("Title", "").lower()
 ]
+print("Address matches:", len(matches))
 
-data_item = None
-data_item_page = None
-for path in PAGE_CANDIDATES:
-    try:
-        r = session.get(BASE + path, timeout=20)
-    except Exception as e:
-        print(f"{path}: fetch failed: {e}")
-        continue
-    has_class = "js-find-collection-result" in r.text
-    print(f"{path}: status={r.status_code} has_js-find-collection-result={has_class}")
-    if has_class:
-        m = re.search(r'class="[^"]*js-find-collection-result[^"]*"[^>]*data-item="([^"]*)"', r.text)
-        if not m:
-            m = re.search(r'data-item="([^"]*)"[^>]*class="[^"]*js-find-collection-result', r.text)
-        if m:
-            data_item = m.group(1)
-            data_item_page = path
-            print("  -> data-item found:", data_item)
-            break
-        else:
-            idx = r.text.find("js-find-collection-result")
-            print("  -> class present but data-item attr not matched, context:")
-            print("    ", r.text[max(0, idx-300):idx+300])
-
-if not data_item:
-    print("\nNo data-item found on any candidate page - stopping here.")
-else:
-    r1 = session.post(f"{BASE}/api/AddressFinder", params={"postcodeOrStreet": POSTCODE, "national": "False"}, timeout=20)
-    addresses = r1.json()
-    matches = [
-        a for a in addresses
-        if a.get("Title", "").strip().lower().startswith(HOUSE_NUMBER.lower() + ",")
-        and STREET_NAME.lower() in a.get("Title", "").lower()
-    ]
-    print("Address matches:", len(matches))
-    if len(matches) == 1:
-        uprn = matches[0]["Uprn"]
-        r2 = session.post(f"{BASE}/api/roundsinformation", params={"item": data_item, "uprn": uprn}, timeout=20)
-        print("roundsinformation STATUS:", r2.status_code)
-        print("roundsinformation BODY (redacted):")
-        print(redact(r2.text))
+if len(matches) == 1:
+    uprn = matches[0]["Uprn"]
+    r2 = session.post(
+        f"{BASE}/api/roundsinformation",
+        params={"item": DATA_ITEM, "uprn": uprn},
+        headers={"Referer": RESULT_PAGE_URL},
+        timeout=20,
+    )
+    print("roundsinformation STATUS:", r2.status_code)
+    print("roundsinformation LENGTH:", len(r2.text))
+    print("roundsinformation BODY (redacted):")
+    print(redact(r2.text))
