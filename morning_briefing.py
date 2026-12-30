@@ -581,6 +581,10 @@ def _check_morning_train_status_impl(now_local):
 
     journey = _find_matching_journey(journeys, departure_local)
     if journey is None:
+        print(f"DEBUG target_utc={departure_local.astimezone(timezone.utc)!r}")
+        print(f"DEBUG {len(journeys)} journeys returned:")
+        for j in journeys[:15]:
+            print(f"DEBUG   {j.get('temporalData', {}).get('departure', {})}")
         return (
             "couldn't find this train in today's results. Check manually: "
             f"[National Rail]({NATIONALRAIL_JOURNEY_PLANNER_URL})"
