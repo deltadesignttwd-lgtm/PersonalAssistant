@@ -485,23 +485,44 @@ def check_office_route_disruption():
         )
 
 
+RTT_API_TOKEN_URL = "https://data.rtt.io/api/get_access_token"
+
+
+def _get_rtt_access_token():
+    """RTT_API_TOKEN（從 api-portal.rtt.io 拿到的）其實是一個長效的 refresh token，
+    不能直接拿去查 /gb-nr/location（實測會得到 401 "Invalid or expired token"）——
+    要先用它當 Bearer 換一個短效（實測約 20 分鐘）的 access token，查詢時用換到的
+    這個 token 才行。"""
+    res = requests.get(
+        RTT_API_TOKEN_URL, headers={"Authorization": f"Bearer {RTT_API_TOKEN}"}, timeout=15,
+    )
+    res.raise_for_status()
+    return res.json()["token"]
+
+
 def _query_rtt_journeys(origin_crs, destination_crs, departure_local, max_attempts=3):
     """呼叫 Realtime Trains 新一代 API 的 /gb-nr/location：查詢從 origin_crs 出發、
     之後會停靠 destination_crs 的班次清單。timeFrom/timeWindow 把查詢範圍縮小到目標
     時間前後各 15 分鐘（而不是抓一整天的時刻表），實測一樣會回傳這個範圍內的所有班次
     （不是只有剛好那一班），所以呼叫端仍要自己從清單裡用 _find_matching_journey() 找出
     目標班次。"""
-    window_start = (departure_local - timedelta(minutes=15)).astimezone(timezone.utc)
+    # 2026-12-30 bug: timeFrom/timeTo 跟回應裡的 scheduleAdvertised/realtimeForecast 一樣，
+    # 都是不帶時區資訊的英國本地時間（跟公開時刻表的慣例一樣），不是 UTC——一開始誤以為
+    # 沒寫時區就是 UTC，先轉成 UTC 才送出去，12 月剛好英國是 GMT（UTC+0）所以數字沒差，
+    # 掩蓋了這個錯誤，但換成英國夏令時間（BST，UTC+1）就會整個抓錯時間範圍。改成直接用
+    # departure_local 的本地時鐘數字，不做任何時區轉換。
+    window_start = departure_local - timedelta(minutes=15)
     params = {
         "code": origin_crs,
         "filterTo": destination_crs,
-        "timeFrom": window_start.strftime("%Y-%m-%dT%H:%MZ"),
+        "timeFrom": window_start.strftime("%Y-%m-%dT%H:%M:%S"),
         "timeWindow": 30,
     }
-    headers = {"Authorization": f"Bearer {RTT_API_TOKEN}"}
     last_error = None
     for attempt in range(1, max_attempts + 1):
         try:
+            access_token = _get_rtt_access_token()
+            headers = {"Authorization": f"Bearer {access_token}"}
             res = requests.get(RTT_API_SEARCH_URL, params=params, headers=headers, timeout=15)
             if res.status_code == 204:  # 204 = 這個時間範圍內沒有任何班次
                 return []
@@ -515,19 +536,26 @@ def _query_rtt_journeys(origin_crs, destination_crs, departure_local, max_attemp
     raise last_error
 
 
+def _parse_rtt_local_datetime(ts):
+    """RTT 回傳的時間字串（scheduleAdvertised/realtimeForecast）沒有時區資訊，例如
+    "2026-12-31T08:10:00"——但這其實就是英國本地時間（跟公開時刻表的慣例一樣），不是
+    UTC，不能套用 _parse_iso() 那種「沒寫時區就當作 UTC」的假設。"""
+    return datetime.fromisoformat(ts)
+
+
 def _find_matching_journey(journeys, departure_local):
     """從回傳的班次清單中找出 temporalData.departure.scheduleAdvertised（GBTT 公開
-    時刻表表定出發時間，ISO 8601 格式）剛好等於目標時間的那一班。"""
-    target_utc = departure_local.astimezone(timezone.utc).replace(second=0, microsecond=0)
+    時刻表表定出發時間）剛好等於目標時間的那一班。"""
+    target_local = departure_local.replace(tzinfo=None, second=0, microsecond=0)
     for journey in journeys:
         scheduled = journey.get("temporalData", {}).get("departure", {}).get("scheduleAdvertised")
         if not scheduled:
             continue
         try:
-            scheduled_dt = _parse_iso(scheduled)
+            scheduled_dt = _parse_rtt_local_datetime(scheduled)
         except ValueError:
             continue
-        if scheduled_dt == target_utc:
+        if scheduled_dt == target_local:
             return journey
     return None
 
@@ -582,7 +610,9 @@ def _check_morning_train_status_impl(now_local):
         forecast = departure.get("realtimeForecast")
         if scheduled and forecast:
             try:
-                delay = round((_parse_iso(forecast) - _parse_iso(scheduled)).total_seconds() / 60)
+                delay = round(
+                    (_parse_rtt_local_datetime(forecast) - _parse_rtt_local_datetime(scheduled)).total_seconds() / 60
+                )
             except ValueError:
                 delay = 0
 
@@ -604,7 +634,7 @@ def _check_morning_train_status_impl(now_local):
         forecast = departure.get("realtimeForecast")
         if forecast:
             try:
-                status_bits.append(f"now expected {_parse_iso(forecast).astimezone(LOCAL_TZ).strftime('%H:%M')}")
+                status_bits.append(f"now expected {_parse_rtt_local_datetime(forecast).strftime('%H:%M')}")
             except ValueError:
                 pass
 

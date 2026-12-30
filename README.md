@@ -430,8 +430,17 @@ briefing without waiting for the real cron-job.org poll interval.
   needs a free account registered at `api-portal.rtt.io` and a Bearer
   token (`Authorization: Bearer <token>` - a different credential type
   from the old Basic Auth pair, hence the secret rename from
-  `RTT_API_USERNAME`/`RTT_API_PASSWORD` to a single `RTT_API_TOKEN`). The
-  endpoint is `GET https://data.rtt.io/gb-nr/location` with query params
+  `RTT_API_USERNAME`/`RTT_API_PASSWORD` to a single `RTT_API_TOKEN`). One
+  gotcha found during setup: the token the portal hands out is a
+  long-life **refresh** token, not something you can use directly against
+  `/gb-nr/location` (that gets a `401 Invalid or expired token`) - it has
+  to be exchanged first for a short-life (~20 minute) access token via
+  `GET https://data.rtt.io/api/get_access_token` (sending the refresh
+  token itself as the Bearer), and it's *that* access token that goes on
+  the real request (`_get_rtt_access_token()`, called fresh on every
+  attempt since the access token is too short-lived to cache across runs).
+  The actual search endpoint is `GET https://data.rtt.io/gb-nr/location`
+  with query params
   `code` (origin CRS), `filterTo` (destination CRS), and `timeFrom`/
   `timeWindow` to bracket the target departure (`_query_rtt_journeys()`,
   using a 30-minute window centred on the target time - a `204` response
