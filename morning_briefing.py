@@ -512,6 +512,18 @@ def _query_rtt_journeys(origin_crs, destination_crs, departure_local, max_attemp
             print(f"Realtime Trains API 錯誤（第 {attempt}/{max_attempts} 次嘗試）: {e}")
             if e.response is not None:
                 print(f"DEBUG response body: {e.response.text[:500]!r}")
+                if attempt == 1:
+                    try:
+                        tok_res = requests.get(
+                            "https://data.rtt.io/api/get_access_token",
+                            headers=headers, timeout=15,
+                        )
+                        body = tok_res.json() if tok_res.ok else tok_res.text[:300]
+                        if isinstance(body, dict):
+                            body.pop("token", None)
+                        print(f"DEBUG get_access_token: status={tok_res.status_code} body={body!r}")
+                    except Exception as tok_e:
+                        print(f"DEBUG get_access_token call failed: {tok_e}")
             if attempt < max_attempts:
                 time.sleep(3 * attempt)
     raise last_error
