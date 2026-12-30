@@ -2,6 +2,7 @@ import re
 import requests
 
 URL = "https://lewisham.gov.uk/myservices/recycling-and-rubbish/your-bins/collection"
+BASE = "https://lewisham.gov.uk"
 
 HEADERS = {
     "User-Agent": (
@@ -15,39 +16,25 @@ session = requests.Session()
 session.headers.update(HEADERS)
 res = session.get(URL, timeout=20)
 text = res.text
-print("STATUS:", res.status_code)
-print("COOKIES:", session.cookies.get_dict())
 
-# Print the full first form block (the formbuilder one) verbatim
-forms = re.findall(r'<form[^>]*>.*?</form>', text, re.DOTALL)
-target_form = None
-for f in forms:
-    if "Uprn" in f:
-        target_form = f
-        break
-
-if target_form:
-    print("\n===== FULL FORM HTML (length %d) =====" % len(target_form))
-    print(target_form)
-else:
-    print("No form containing 'Uprn' found")
-
-# Look for any JS config / API endpoints referencing address lookup, postcode, uprn
-print("\n===== Script tags mentioning address/postcode/uprn/api =====")
-scripts = re.findall(r'<script[^>]*>(.*?)</script>', text, re.DOTALL)
-for s in scripts:
-    if re.search(r'address|postcode|uprn|lookup', s, re.IGNORECASE) and len(s) < 5000:
-        print("---SCRIPT---")
-        print(s[:2000])
-
-print("\n===== External script src referencing form/address/lookup =====")
+print("===== ALL script src tags =====")
 srcs = re.findall(r'<script[^>]*src="([^"]+)"', text)
 for s in srcs:
-    if re.search(r'form|address|lookup|postcode', s, re.IGNORECASE):
-        print(" ", s)
+    print(" ", s)
 
-print("\n===== data- attributes near 'Uprn' or 'postcode' =====")
-for m in re.finditer(r'postcode|Uprn', text, re.IGNORECASE):
-    idx = m.start()
-    print(" CONTEXT:", text[max(0, idx-300):idx+300].replace("\n", " "))
-    print("  ---")
+# Fetch any JS bundle that looks custom (not jquery/sitecore generic) and grep for
+# address-finder related endpoint strings
+candidates = [s for s in srcs if "jquery" not in s.lower() and "experienceforms" not in s.lower()]
+print(f"\n===== Fetching {len(candidates)} candidate JS files for 'address-finder' clues =====")
+for src in candidates:
+    full = src if src.startswith("http") else BASE + src
+    try:
+        r = session.get(full, timeout=15)
+        content = r.text
+        print(f"\n--- {full} (status {r.status_code}, length {len(content)}) ---")
+        if "address" in content.lower() or "uprn" in content.lower():
+            for m in re.finditer(r'address[-_]?finder|uprn|addresslookup', content, re.IGNORECASE):
+                idx = m.start()
+                print("  MATCH CONTEXT:", content[max(0,idx-200):idx+300].replace("\n"," "))
+    except Exception as e:
+        print(f"  fetch failed: {e}")
