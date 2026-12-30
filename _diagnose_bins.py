@@ -73,7 +73,12 @@ else:
         "X-Requested-With": "XMLHttpRequest",
         "Referer": COLLECTION_PAGE_URL,
     }
-    r2 = session.post(f"{BASE}{action}", data=payload, headers=ajax_headers, timeout=20)
+    # 表單宣告 enctype="multipart/form-data"，用 requests 的 data= 預設會送成
+    # application/x-www-form-urlencoded，伺服器端嚴格要求 multipart 導致 400。
+    # 用 files= 這個技巧（value 用 (None, value) 包起來）強制 requests 送出
+    # multipart/form-data，不需要真的有檔案。
+    multipart_payload = {k: (None, v) for k, v in payload.items()}
+    r2 = session.post(f"{BASE}{action}", files=multipart_payload, headers=ajax_headers, timeout=20)
     print("\nForm submit STATUS:", r2.status_code)
     print("Form submit response length:", len(r2.text))
     print("Form submit response (redacted):")
