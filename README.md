@@ -29,10 +29,11 @@ of the full briefing instead of waiting for the 07:00 run.
 - **Monday-Friday only, and only if disrupted:** 08:10 Lewisham -> Charing
   Cross train check - a second, independent commute check alongside the
   Office Route Check above, but at a different level of detail: instead of
-  querying overall TfL line status, it asks National Rail directly for the
-  real-time status of this one specific Southeastern service (see notes
-  below). Silent when the train is running normally; when disrupted, shows
-  its status, delay, and any revised departure time
+  querying overall TfL line status, it asks the Realtime Trains API
+  (api.rtt.io) for the real-time status of this one specific Southeastern
+  service (see notes below). Silent when the train is running normally;
+  when disrupted, shows its status, delay, and (for cancellations) the
+  reason
 - **Every day (not just weekdays), and only if one is found:** Strike Alert
   - checks whether a tube/DLR/Overground/Elizabeth line/Tram strike is
     scheduled for *tomorrow* (see notes below for how, and an honest
@@ -76,6 +77,8 @@ Set under **Settings -> Secrets and variables -> Actions**:
 | `TG_CHAT_ID` | Telegram chat ID to send messages to |
 | `BIN_POSTCODE` | Postcode to search for the Bin Collection check (e.g. `AB1 2CD`) |
 | `BIN_ADDRESS_MATCH` | House number + street name to pick out of the postcode's address list (e.g. `12 Example Road`) - matched against the format Lewisham's address API returns (see notes below). These live in secrets rather than the source code because this repo is public |
+| `RTT_API_USERNAME` | Realtime Trains API username - from the account's "API Auth Credentials" page (api-portal.rtt.io), **not** the login username (see notes below) |
+| `RTT_API_PASSWORD` | Realtime Trains API password, same page as above |
 
 ## Scheduling architecture - why there's no `schedule:` in the workflow files
 
@@ -140,12 +143,11 @@ for testing outside their normal day-of-week:
 
 - `force_office_check` (boolean) - include the office route check, and also
   the 08:10 Lewisham -> Charing Cross train check (both keyed off this same
-  flag), even on a non-weekday. Note the train check needs the target
-  departure to still be in the future - forcing it on a day/time where
-  08:10 has already passed gets a `400` from the National Rail API (caught
-  and shown as a "couldn't check" fallback, not a crash) rather than real
-  data; pair this with `simulated_now` set to an actual future morning to
-  test it properly
+  flag), even on a non-weekday. Unlike the old National Rail API, the
+  Realtime Trains API the train check now uses has no issue with a past
+  departure time (it's a timetable/history lookup, not a live-journey
+  planner), so this works fine even when run well after 08:10 has passed -
+  pair with `simulated_now` if you want to test a specific day instead
 - `simulated_now` (string, ISO datetime e.g. `2026-09-28T07:00:00`) -
   simulate "now" as this date/time instead of the real current time, so the
   weekday-only sections react as if it were actually that day - unlike
@@ -400,48 +402,49 @@ briefing without waiting for the real cron-job.org poll interval.
   weekday-morning check alongside the Office Route Check - requested
   specifically for this one Southeastern service, at the train level rather
   than the TfL-line level the Office Route Check uses.
-  `nationalrail.co.uk/journey-planner` (the page a URL like
-  `?type=single&origin=LEW&destination=CHX&...&leavingHour=08&leavingMin=10`
-  points at) is a Next.js SPA - the server-rendered HTML has no journey data
-  at all, it's fetched client-side after the page loads. Captured via a
-  headless browser recording real network traffic (not static scraping,
-  which only turned up marketing copy and dead-end links) that the page
-  actually calls `https://jpservices.nationalrail.co.uk/journey-planner`, a
-  plain JSON `POST` API with no key, no login, and no bot-challenge at all -
-  confirmed a vanilla `requests.post()` with the same JSON payload returns
-  identical data to what the browser receives, so no browser is needed at
-  runtime. The payload shape:
-  ```json
-  {
-    "origin": {"crs": "LEW", "group": false},
-    "destination": {"crs": "CHX", "group": false},
-    "outwardTime": {"travelTime": "2026-11-16T08:10:00Z", "type": "DEPART"},
-    "fareRequestDetails": {"passengers": {"adult": 1, "child": 0}, "fareClass": "ANY", "railcards": []},
-    "directTrains": false, "reducedTransferTime": false, "onlySearchForSleeper": false,
-    "overtakenTrains": true, "useAlternativeServices": false, "increasedInterchange": "ZERO"
-  }
-  ```
-  The response's `outwardJourneys` is a list of roughly 10 services
-  bracketing the requested time (not just the one asked for), each with
-  `timetable.scheduled`/`timetable.realtime` departure times, `rawStatus`
-  (e.g. `"NORMAL"`), `delayInMinutes`, and `serviceBulletins`.
-  `_find_matching_journey()` picks the one whose scheduled departure exactly
-  equals the requested time. `check_morning_train_status()` returns `None`
-  (section omitted entirely, same "quiet unless there's a problem"
-  philosophy as every other weekday route check) when `delayInMinutes <= 0`
-  and `rawStatus` is `"NORMAL"`/empty; otherwise it reports the status,
-  delay, and revised departure time, plus any `serviceBulletins` whose
-  `category` isn't `"Accessibility"` (lift-out-of-order type notices exist
-  on effectively every query and would otherwise show up as noise on every
-  single run). The `outwardTime` must be a genuinely future departure - a
-  same-day query for a time already in the past gets a `400 Bad Request`
-  from the API (hit this once when manually test-firing the check well
-  after 08:10 had already passed; a `simulated_now` test for an actual
-  future morning confirmed the real call working end-to-end). Network
-  failures retry 3 times with backoff, same pattern as every other external
-  call in this script; if the API is unreachable or this exact departure
-  time isn't found in the results, it falls back to a manual-check link to
-  the live journey planner rather than failing silently.
+  **Original approach (no longer used):** `nationalrail.co.uk/journey-planner`
+  is a Next.js SPA - the server-rendered HTML has no journey data, it's
+  fetched client-side after the page loads. The page's own JS was found
+  (via network-traffic capture) to call
+  `https://jpservices.nationalrail.co.uk/journey-planner`, a plain JSON
+  `POST` API that at the time needed no key, no login, and no bot-challenge,
+  so a vanilla `requests.post()` with the same payload worked with no
+  browser at runtime. **This stopped working in December 2026**: every call
+  started returning `403 Forbidden`, and a debug dump of the response body
+  showed Cloudflare's "Attention Required!" interactive JS challenge page -
+  a bot-management check that a plain HTTP client can never pass (it
+  requires actually executing the challenge JS in a browser), regardless of
+  what headers are sent. This wasn't a quick fix, so the check switched to a
+  different data source entirely.
+  **Current approach:** the [Realtime Trains](https://www.realtimetrains.co.uk/)
+  Pull API (`api.rtt.io`), which requires registering a free account and
+  using HTTP Basic Auth with the credentials from the account's **"API Auth
+  Credentials"** page (`api-portal.rtt.io`) - note this is a *different*
+  username/password from the one used to log into the website, which is
+  why it's a separate pair of secrets. The endpoint is
+  `GET https://api.rtt.io/api/v1/json/search/{originCrs}/to/{destinationCrs}/{yyyy}/{mm}/{dd}/{hhmm}`
+  (`_query_rtt_journeys()`); like the old API, the response's `services` list
+  brackets the requested time rather than returning just the one service, so
+  `_find_matching_journey()` still picks out the entry whose
+  `locationDetail.gbttBookedDeparture` (the public-timetable departure time,
+  as an `"HHMM"` string) matches exactly. From there, `plannedCancel`
+  (service-level) or `locationDetail.cancelReasonCode` (station-level) means
+  cancelled, with `cancelReasonLongText`/`cancelReasonShortText` as the
+  reason shown; otherwise `locationDetail.realtimeGbttDepartureLateness`
+  (integer minutes late against the public timetable) decides whether it's
+  disrupted, with `locationDetail.realtimeDeparture` (also `"HHMM"`) shown as
+  the revised departure time. `check_morning_train_status()` still returns
+  `None` (section omitted) when neither condition is met, same "quiet unless
+  there's a problem" philosophy as every other weekday route check. The RTT
+  API doesn't expose anything equivalent to the old API's `serviceBulletins`
+  (general notices like lift-out-of-order), so those no longer appear - a
+  minor loss, but the check itself (delay/cancellation for this specific
+  train) is unaffected. Network failures retry 3 times with backoff, same
+  pattern as every other external call in this script; if the API is
+  unreachable, the `RTT_API_USERNAME`/`RTT_API_PASSWORD` secrets aren't set,
+  or this exact departure time isn't found in the results, it falls back to
+  a manual-check link to the live journey planner rather than failing
+  silently.
 - **2026-10-08 bug and fix - relevance logic for the office/home route
   checks.** `_get_tfl_line_disruptions()` now returns structured
   `{"line", "severity", "reason"}` dicts (using TfL's own
