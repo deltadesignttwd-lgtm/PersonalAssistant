@@ -28,6 +28,8 @@ jobs:
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          BIN_POSTCODE: ${{ secrets.BIN_POSTCODE }}
+          BIN_ADDRESS_MATCH: ${{ secrets.BIN_ADDRESS_MATCH }}
           MODE: poll_commands
         run: python morning_briefing.py
 
