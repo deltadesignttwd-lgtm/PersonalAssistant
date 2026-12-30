@@ -19,4 +19,7 @@ jobs:
         run: pip install requests
 
       - name: Run diagnostic
+        env:
+          BIN_POSTCODE: ${{ secrets.BIN_POSTCODE }}
+          BIN_ADDRESS_MATCH: ${{ secrets.BIN_ADDRESS_MATCH }}
         run: python _diagnose_bins.py
