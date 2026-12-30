@@ -3,12 +3,11 @@ import re
 import requests
 
 BASE = "https://lewisham.gov.uk"
-COLLECTION_PAGE_URL = f"{BASE}/myservices/recycling-and-rubbish/your-bins/collection"
 
 POSTCODE = os.environ["BIN_POSTCODE"]
 ADDRESS_MATCH = os.environ["BIN_ADDRESS_MATCH"]
-# 街名部分（去掉門牌號碼）用來做比對，但不把完整門牌號碼印出來
-STREET_ONLY = " ".join(ADDRESS_MATCH.split()[1:]) if ADDRESS_MATCH.split()[0].isdigit() else ADDRESS_MATCH
+parts = ADDRESS_MATCH.split(maxsplit=1)
+HOUSE_NUMBER, STREET_NAME = parts[0], parts[1]
 
 HEADERS = {
     "User-Agent": (
@@ -18,9 +17,7 @@ HEADERS = {
 }
 
 
-def safe_preview(text):
-    """把數字全部換成 #（藏住確切門牌號碼），並把完整 postcode/address 字串也
-    清掉，只留下格式結構可以看。"""
+def redact(text):
     out = re.sub(r"\d", "#", text)
     for secret in (POSTCODE, ADDRESS_MATCH):
         out = re.sub(re.escape(re.sub(r"\d", "#", secret)), "[REDACTED]", out, flags=re.IGNORECASE)
@@ -30,27 +27,46 @@ def safe_preview(text):
 session = requests.Session()
 session.headers.update(HEADERS)
 
-res = session.get(COLLECTION_PAGE_URL, timeout=20)
-print("Collection page STATUS:", res.status_code)
-
-idx = res.text.find("js-find-collection-result")
-print("\nRaw context around js-find-collection-result (static page content, not personal):")
-print(res.text[max(0, idx-200):idx+200])
+PAGE_CANDIDATES = [
+    "/myservices/recycling-and-rubbish/your-bins/collection",
+    "/myservices/recycling-and-rubbish/your-bins",
+    "/",
+]
+data_item = None
+data_item_page = None
+for path in PAGE_CANDIDATES:
+    r = session.get(BASE + path, timeout=20)
+    has_class = "js-find-collection-result" in r.text
+    print(f"{path}: status={r.status_code} has_js-find-collection-result={has_class}")
+    if has_class:
+        m = re.search(r'class="[^"]*js-find-collection-result[^"]*"[^>]*data-item="([^"]*)"', r.text)
+        if not m:
+            m = re.search(r'data-item="([^"]*)"[^>]*class="[^"]*js-find-collection-result', r.text)
+        if m:
+            data_item = m.group(1)
+            data_item_page = path
+            print("  -> data-item found:", data_item)
+            break
 
 r1 = session.post(f"{BASE}/api/AddressFinder", params={"postcodeOrStreet": POSTCODE, "national": "False"}, timeout=20)
-print("\nAddressFinder STATUS:", r1.status_code)
 addresses = r1.json()
-print("Number of addresses returned:", len(addresses))
+print("\nAddressFinder: total addresses:", len(addresses))
 
-titles = [a.get("Title", "") for a in addresses]
-street_only_matches = [t for t in titles if STREET_ONLY.lower() in t.lower()]
-print(f"Titles containing street name only ({len(street_only_matches)} of {len(titles)}):")
-for t in street_only_matches[:8]:
-    print("  -", safe_preview(t))
+matches = [
+    a for a in addresses
+    if a.get("Title", "").strip().lower().startswith(HOUSE_NUMBER.lower() + ",")
+    and STREET_NAME.lower() in a.get("Title", "").lower()
+]
+print("Matches with house-number+comma logic:", len(matches))
+for a in matches:
+    print("  matched title (redacted):", redact(a.get("Title", "")))
 
-exact_matches = [t for t in titles if ADDRESS_MATCH.lower() in t.lower()]
-print("\nExact full-string matches:", len(exact_matches))
-
-print("\nFirst 5 titles overall (digits masked):")
-for t in titles[:5]:
-    print("  -", safe_preview(t))
+if len(matches) == 1 and data_item:
+    uprn = matches[0]["Uprn"]
+    print(f"\nCalling /api/roundsinformation on page {data_item_page} with item={data_item}")
+    r2 = session.post(f"{BASE}/api/roundsinformation", params={"item": data_item, "uprn": uprn}, timeout=20)
+    print("roundsinformation STATUS:", r2.status_code)
+    print("roundsinformation BODY (redacted):")
+    print(redact(r2.text))
+else:
+    print("\nNot calling roundsinformation - matches != 1 or no data-item found on any candidate page.")
