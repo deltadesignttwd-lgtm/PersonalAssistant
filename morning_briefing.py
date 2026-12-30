@@ -656,15 +656,26 @@ LEWISHAM_BIN_RESULT_PAGE_URL = (
 )
 LEWISHAM_BIN_DATA_ITEM = "{23423835-d2a6-41b1-9637-29e5e8cc2df7}"
 
+# 沒有自訂 User-Agent 的話，requests 預設送出的 "python-requests/x.x" 會被擋
+# （AddressFinder 回 403），診斷階段用一般瀏覽器的 UA 才過得去。
+_LEWISHAM_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    ),
+}
 
-def _redact_bin_secrets(text):
-    """萬一哪個例外訊息（例如 requests 的錯誤裡包含完整請求 URL）不小心夾帶了
-    postcode/address，印之前先清掉，雙重保險。"""
-    out = text
-    for secret in (BIN_POSTCODE, BIN_ADDRESS_MATCH):
-        if secret:
-            out = re.sub(re.escape(secret), "[REDACTED]", out, flags=re.IGNORECASE)
-    return out
+
+def _safe_bin_error_summary(e):
+    """絕對不要把原始例外訊息（str(e)）印出來——requests 對連線錯誤/HTTP 錯誤
+    的訊息常常包含完整請求 URL（含 postcode 這個 query 參數），而 URL encoding
+    可能是空格、"+"、"%20" 等各種變形，光靠字串比對清除很容易漏掉某種變形（這個
+    漏洞曾經真的讓 postcode 外洩到這個公開 repo 的 Actions log 裡）。這裡只印出
+    例外的類型跟（如果有的話）HTTP 狀態碼，完全不接觸請求內容。"""
+    status = getattr(getattr(e, "response", None), "status_code", None)
+    if status is not None:
+        return f"{type(e).__name__} (HTTP {status})"
+    return type(e).__name__
 
 
 def _get_lewisham_uprn(max_attempts=3):
@@ -675,6 +686,7 @@ def _get_lewisham_uprn(max_attempts=3):
             res = requests.post(
                 LEWISHAM_ADDRESS_FINDER_API_URL,
                 params={"postcodeOrStreet": BIN_POSTCODE, "national": "False"},
+                headers=_LEWISHAM_HEADERS,
                 timeout=15,
             )
             res.raise_for_status()
@@ -682,7 +694,7 @@ def _get_lewisham_uprn(max_attempts=3):
             break
         except requests.exceptions.RequestException as e:
             last_error = e
-            print(f"Lewisham AddressFinder API 錯誤（第 {attempt}/{max_attempts} 次嘗試）: {_redact_bin_secrets(str(e))}")
+            print(f"Lewisham AddressFinder API 錯誤（第 {attempt}/{max_attempts} 次嘗試）: {_safe_bin_error_summary(e)}")
             if attempt < max_attempts:
                 time.sleep(3 * attempt)
     else:
@@ -706,14 +718,14 @@ def _get_lewisham_bin_schedule_html(uprn, max_attempts=3):
             res = requests.post(
                 LEWISHAM_ROUNDS_INFO_API_URL,
                 params={"item": LEWISHAM_BIN_DATA_ITEM, "uprn": uprn},
-                headers={"Referer": LEWISHAM_BIN_RESULT_PAGE_URL},
+                headers={**_LEWISHAM_HEADERS, "Referer": LEWISHAM_BIN_RESULT_PAGE_URL},
                 timeout=15,
             )
             res.raise_for_status()
             return res.json()  # API 回傳的是一個 JSON 字串，內容是 HTML 片段
         except requests.exceptions.RequestException as e:
             last_error = e
-            print(f"Lewisham roundsinformation API 錯誤（第 {attempt}/{max_attempts} 次嘗試）: {_redact_bin_secrets(str(e))}")
+            print(f"Lewisham roundsinformation API 錯誤（第 {attempt}/{max_attempts} 次嘗試）: {_safe_bin_error_summary(e)}")
             if attempt < max_attempts:
                 time.sleep(3 * attempt)
     raise last_error
@@ -755,7 +767,7 @@ def _check_bin_collection_impl():
         html = _get_lewisham_bin_schedule_html(uprn)
         return _format_lewisham_bin_schedule(html)
     except Exception as e:
-        print(f"Lewisham 垃圾收運查詢失敗: {_redact_bin_secrets(str(e))}")
+        print(f"Lewisham 垃圾收運查詢失敗: {_safe_bin_error_summary(e)}")
         return (
             "couldn't check this week's bin collection schedule. Check manually: "
             f"[Lewisham bin collection]({LEWISHAM_BIN_RESULT_PAGE_URL})"
