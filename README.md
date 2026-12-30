@@ -29,9 +29,9 @@ of the full briefing instead of waiting for the 07:00 run.
 - **Monday-Friday only, and only if disrupted:** 08:10 Lewisham -> Charing
   Cross train check - a second, independent commute check alongside the
   Office Route Check above, but at a different level of detail: instead of
-  querying overall TfL line status, it asks the Realtime Trains API
-  (api.rtt.io) for the real-time status of this one specific Southeastern
-  service (see notes below). Silent when the train is running normally;
+  querying overall TfL line status, it asks the Realtime Trains Next
+  Generation API (data.rtt.io) for the real-time status of this one
+  specific Southeastern service (see notes below). Silent when the train is running normally;
   when disrupted, shows its status, delay, and (for cancellations) the
   reason
 - **Every day (not just weekdays), and only if one is found:** Strike Alert
@@ -77,8 +77,7 @@ Set under **Settings -> Secrets and variables -> Actions**:
 | `TG_CHAT_ID` | Telegram chat ID to send messages to |
 | `BIN_POSTCODE` | Postcode to search for the Bin Collection check (e.g. `AB1 2CD`) |
 | `BIN_ADDRESS_MATCH` | House number + street name to pick out of the postcode's address list (e.g. `12 Example Road`) - matched against the format Lewisham's address API returns (see notes below). These live in secrets rather than the source code because this repo is public |
-| `RTT_API_USERNAME` | Realtime Trains API username - from the account's "API Auth Credentials" page (api-portal.rtt.io), **not** the login username (see notes below) |
-| `RTT_API_PASSWORD` | Realtime Trains API password, same page as above |
+| `RTT_API_TOKEN` | Realtime Trains Next Generation API access token, from api-portal.rtt.io (see notes below) |
 
 ## Scheduling architecture - why there's no `schedule:` in the workflow files
 
@@ -416,34 +415,46 @@ briefing without waiting for the real cron-job.org poll interval.
   requires actually executing the challenge JS in a browser), regardless of
   what headers are sent. This wasn't a quick fix, so the check switched to a
   different data source entirely.
-  **Current approach:** the [Realtime Trains](https://www.realtimetrains.co.uk/)
-  Pull API (`api.rtt.io`), which requires registering a free account and
-  using HTTP Basic Auth with the credentials from the account's **"API Auth
-  Credentials"** page (`api-portal.rtt.io`) - note this is a *different*
-  username/password from the one used to log into the website, which is
-  why it's a separate pair of secrets. The endpoint is
-  `GET https://api.rtt.io/api/v1/json/search/{originCrs}/to/{destinationCrs}/{yyyy}/{mm}/{dd}/{hhmm}`
-  (`_query_rtt_journeys()`); like the old API, the response's `services` list
-  brackets the requested time rather than returning just the one service, so
-  `_find_matching_journey()` still picks out the entry whose
-  `locationDetail.gbttBookedDeparture` (the public-timetable departure time,
-  as an `"HHMM"` string) matches exactly. From there, `plannedCancel`
-  (service-level) or `locationDetail.cancelReasonCode` (station-level) means
-  cancelled, with `cancelReasonLongText`/`cancelReasonShortText` as the
-  reason shown; otherwise `locationDetail.realtimeGbttDepartureLateness`
-  (integer minutes late against the public timetable) decides whether it's
-  disrupted, with `locationDetail.realtimeDeparture` (also `"HHMM"`) shown as
-  the revised departure time. `check_morning_train_status()` still returns
-  `None` (section omitted) when neither condition is met, same "quiet unless
-  there's a problem" philosophy as every other weekday route check. The RTT
-  API doesn't expose anything equivalent to the old API's `serviceBulletins`
-  (general notices like lift-out-of-order), so those no longer appear - a
-  minor loss, but the check itself (delay/cancellation for this specific
-  train) is unaffected. Network failures retry 3 times with backoff, same
-  pattern as every other external call in this script; if the API is
-  unreachable, the `RTT_API_USERNAME`/`RTT_API_PASSWORD` secrets aren't set,
-  or this exact departure time isn't found in the results, it falls back to
-  a manual-check link to the live journey planner rather than failing
+  **Second approach (also abandoned):** the
+  [Realtime Trains](https://www.realtimetrains.co.uk/) legacy "Pull API"
+  (`api.rtt.io`, HTTP Basic Auth via the account's "API Auth Credentials"
+  page). This looked like it worked when first implemented, but every call
+  started returning `418 I'm a Teapot` as soon as real credentials were
+  added - RTT had already announced (via their blog and the
+  `realtimetrains/api-specification` GitHub repo's README) that
+  `api.rtt.io` is **closed** and `secure.realtimetrains.co.uk` is being
+  phased out, as part of a migration to a new "Next Generation API" -
+  RTT appears to use the joke HTTP 418 status code as a deliberate
+  "this API is dead" signal for calls to the closed endpoint.
+  **Current approach:** the Next Generation API at `data.rtt.io`, which
+  needs a free account registered at `api-portal.rtt.io` and a Bearer
+  token (`Authorization: Bearer <token>` - a different credential type
+  from the old Basic Auth pair, hence the secret rename from
+  `RTT_API_USERNAME`/`RTT_API_PASSWORD` to a single `RTT_API_TOKEN`). The
+  endpoint is `GET https://data.rtt.io/gb-nr/location` with query params
+  `code` (origin CRS), `filterTo` (destination CRS), and `timeFrom`/
+  `timeWindow` to bracket the target departure (`_query_rtt_journeys()`,
+  using a 30-minute window centred on the target time - a `204` response
+  means no services in that window). Like both older APIs, the response's
+  `services` list brackets the requested time rather than returning just
+  the one service, so `_find_matching_journey()` still picks out the entry
+  whose `temporalData.departure.scheduleAdvertised` (the public-timetable
+  departure time, now ISO 8601 instead of an `"HHMM"` string) matches
+  exactly. From there, `temporalData.departure.isCancelled` means
+  cancelled, with the `reasons[]` entry whose `type` is `"CANCEL"` giving
+  the reason text shown. The API's own lateness field
+  (`realtimeAdvertisedLateness`) is documented as only populated once the
+  train has actually departed, which is too late for a check that runs at
+  07:00 for an 08:10 departure - so delay is instead computed directly as
+  `realtimeForecast - scheduleAdvertised` in minutes (this is this script's
+  own inference, not something the API calculates for you).
+  `check_morning_train_status()` still returns `None` (section omitted)
+  when neither condition is met, same "quiet unless there's a problem"
+  philosophy as every other weekday route check. Network failures retry 3
+  times with backoff, same pattern as every other external call in this
+  script; if the API is unreachable, the `RTT_API_TOKEN` secret isn't set,
+  or this exact departure time isn't found in the results, it falls back
+  to a manual-check link to the live journey planner rather than failing
   silently.
 - **2026-10-08 bug and fix - relevance logic for the office/home route
   checks.** `_get_tfl_line_disruptions()` now returns structured
