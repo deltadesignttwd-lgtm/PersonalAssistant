@@ -1,0 +1,29 @@
+name: RTT Token Renewal Reminder
+
+on:
+  # No internal "schedule:" trigger here on purpose - see README.md. Timing
+  # (every ~14 days) is owned by an external cron-job.org job calling
+  # workflow_dispatch, same pattern as the other workflows.
+  workflow_dispatch:
+
+jobs:
+  send-reminder:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Send RTT token renewal reminder
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          MODE: rtt_token_reminder
+        run: python morning_briefing.py

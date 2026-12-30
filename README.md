@@ -67,6 +67,13 @@ polled every 1-2 minutes by an external scheduler - see notes below):
 - Messages from any chat other than the configured one, or text that
   doesn't match a recognized command, are silently ignored.
 
+**Every ~14 days** (`morning_briefing.py`, `MODE=rtt_token_reminder`):
+
+- A reminder to regenerate the `RTT_API_TOKEN` secret - the Realtime Trains
+  refresh token it's based on expires after about 14 days with no way to
+  auto-renew (see notes below), so this is a fixed-schedule nag rather than
+  a "something's wrong" alert like everything else in this list.
+
 ## Required repository secrets
 
 Set under **Settings -> Secrets and variables -> Actions**:
@@ -97,10 +104,10 @@ confusing duplicate message hours after the real one.
 
 ### cron-job.org jobs required
 
-All three jobs call the GitHub Actions "create a workflow dispatch event" API:
+All four jobs call the GitHub Actions "create a workflow dispatch event" API:
 `POST https://api.github.com/repos/deltadesignttwd-lgtm/PersonalAssistant/actions/workflows/{workflow_file}/dispatches`
 
-Common settings for all three jobs:
+Common settings for all four jobs:
 - **Method:** POST
 - **Headers:**
   - `Authorization: Bearer <PAT>` (see below)
@@ -119,6 +126,7 @@ Common settings for all three jobs:
 | Daily briefing | `morning-briefing.yml` | Every day, 07:00 |
 | Evening commute check | `evening-briefing.yml` | Weekdays (Mon-Fri), 17:30 |
 | Telegram command poll | `telegram-poll.yml` | Every day, every 1-2 minutes, all day |
+| RTT token renewal reminder | `rtt-token-reminder.yml` | Every 14 days (any time of day - it's just a Telegram nag, not day/time-sensitive) |
 
 **If you still have the two "Weekend ping" cron-job.org jobs** (5 min and 3
 min, calling `saturday-route-pings.yml`) **from before the Sat/Sun gym route
