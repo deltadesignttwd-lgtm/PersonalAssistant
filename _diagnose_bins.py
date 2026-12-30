@@ -30,12 +30,12 @@ session.headers.update(HEADERS)
 res = session.get(COLLECTION_PAGE_URL, timeout=20)
 text = res.text
 
-form_match = re.search(r'<form[^>]*data-sc-fxb="([^"]+)"[^>]*action="([^"]*)"[^>]*>', text)
-action = form_match.group(2).replace("&amp;", "&") if form_match else None
-print("Form action:", action)
-
 forms = re.findall(r'<form[^>]*>.*?</form>', text, re.DOTALL)
 target_form = next((f for f in forms if "Uprn" in f or "data-sc-field-name=\"Uprn\"" in f), None)
+
+action_match = re.search(r'<form[^>]*\baction="([^"]*)"', target_form)
+action = action_match.group(1).replace("&amp;", "&") if action_match else None
+print("Form action:", action)
 
 hidden_inputs = re.findall(r'<input[^>]*type="hidden"[^>]*>', target_form)
 payload = {}
