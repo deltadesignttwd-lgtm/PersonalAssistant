@@ -1,12 +1,7 @@
 import re
 import requests
 
-BASE = "https://lewisham.gov.uk"
-ENTRY_CANDIDATES = [
-    "/myservices/recycling-and-rubbish/your-bins/collection/find-your-collection-day",
-    "/myservices/recycling-and-rubbish/your-bins/collection",
-    "/myservices/recycling-and-rubbish/your-bins",
-]
+URL = "https://lewisham.gov.uk/myservices/recycling-and-rubbish/your-bins/collection"
 
 HEADERS = {
     "User-Agent": (
@@ -18,28 +13,41 @@ HEADERS = {
 
 session = requests.Session()
 session.headers.update(HEADERS)
+res = session.get(URL, timeout=20)
+text = res.text
+print("STATUS:", res.status_code)
+print("COOKIES:", session.cookies.get_dict())
 
-for path in ENTRY_CANDIDATES:
-    url = BASE + path
-    res = session.get(url, timeout=20)
-    print(f"\n===== GET {url} =====")
-    print("STATUS:", res.status_code, "LENGTH:", len(res.text))
-    text = res.text
+# Print the full first form block (the formbuilder one) verbatim
+forms = re.findall(r'<form[^>]*>.*?</form>', text, re.DOTALL)
+target_form = None
+for f in forms:
+    if "Uprn" in f:
+        target_form = f
+        break
 
-    forms = re.findall(r'<form[^>]*>.*?</form>', text, re.DOTALL)
-    print(f"Found {len(forms)} form blocks")
-    for f in forms:
-        action = re.search(r'action="([^"]*)"', f)
-        method = re.search(r'method="([^"]*)"', f)
-        inputs = re.findall(r'<input[^>]*name="([^"]+)"[^>]*(?:value="([^"]*)")?[^>]*>', f)
-        selects = re.findall(r'<select[^>]*name="([^"]+)"', f)
-        if action and "search" not in (action.group(1) or "").lower():
-            print(" form action:", action.group(1) if action else None, "method:", method.group(1) if method else None)
-            print(" inputs:", inputs)
-            print(" selects:", selects)
+if target_form:
+    print("\n===== FULL FORM HTML (length %d) =====" % len(target_form))
+    print(target_form)
+else:
+    print("No form containing 'Uprn' found")
 
-    # look for any postcode-related hints
-    for marker in ["postcode", "find your collection day", "bin collection", "uprn", "property"]:
-        count = text.lower().count(marker.lower())
-        if count:
-            print(f"  marker {marker!r}: {count}")
+# Look for any JS config / API endpoints referencing address lookup, postcode, uprn
+print("\n===== Script tags mentioning address/postcode/uprn/api =====")
+scripts = re.findall(r'<script[^>]*>(.*?)</script>', text, re.DOTALL)
+for s in scripts:
+    if re.search(r'address|postcode|uprn|lookup', s, re.IGNORECASE) and len(s) < 5000:
+        print("---SCRIPT---")
+        print(s[:2000])
+
+print("\n===== External script src referencing form/address/lookup =====")
+srcs = re.findall(r'<script[^>]*src="([^"]+)"', text)
+for s in srcs:
+    if re.search(r'form|address|lookup|postcode', s, re.IGNORECASE):
+        print(" ", s)
+
+print("\n===== data- attributes near 'Uprn' or 'postcode' =====")
+for m in re.finditer(r'postcode|Uprn', text, re.IGNORECASE):
+    idx = m.start()
+    print(" CONTEXT:", text[max(0, idx-300):idx+300].replace("\n", " "))
+    print("  ---")
