@@ -586,6 +586,17 @@ def _check_morning_train_status_impl(now_local):
         )
     except Exception as e:
         print(f"Morning Train 查詢失敗: {e}")
+        # RTT_API_TOKEN（refresh token）只有效 14 天，過期後查詢會一路 401 到底——
+        # 用狀態碼特別標出來，而不是跟其他原因混在同一句「couldn't check」裡，不然
+        # 之後再發生同樣的事又要重新查一次 log 才找得到原因。
+        status = getattr(getattr(e, "response", None), "status_code", None)
+        if status == 401:
+            return (
+                "couldn't check this train - RTT_API_TOKEN may have expired (refresh "
+                "tokens are only valid ~14 days). Generate a new one at api-portal.rtt.io "
+                "and update the secret. Check manually: "
+                f"[National Rail]({NATIONALRAIL_JOURNEY_PLANNER_URL})"
+            )
         return (
             "couldn't check this train. Check manually: "
             f"[National Rail]({NATIONALRAIL_JOURNEY_PLANNER_URL})"
