@@ -36,6 +36,8 @@ jobs:
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          BIN_POSTCODE: ${{ secrets.BIN_POSTCODE }}
+          BIN_ADDRESS_MATCH: ${{ secrets.BIN_ADDRESS_MATCH }}
           MODE: full
           FORCE_OFFICE_CHECK: ${{ github.event.inputs.force_office_check }}
           SIMULATED_NOW: ${{ github.event.inputs.simulated_now }}

@@ -9,6 +9,11 @@ from zoneinfo import ZoneInfo
 TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN")
 TG_CHAT_ID = os.environ.get("TG_CHAT_ID")
 
+# 這兩個是私人地址資訊（門牌/郵遞區號），放在 repository secret 而不是寫死在
+# 程式碼裡——這個 repo 是 public 的，寫死在原始碼會直接公開曝光。
+BIN_POSTCODE = os.environ.get("BIN_POSTCODE", "")
+BIN_ADDRESS_MATCH = os.environ.get("BIN_ADDRESS_MATCH", "")
+
 LOCAL_TZ = ZoneInfo("Europe/London")
 
 # Lewisham 經緯度 (51.4615, -0.0102)
@@ -620,6 +625,143 @@ def _check_home_from_office_route_disruption_impl():
         )
 
 
+# Lewisham 議會的 find-your-collection-day 頁面本身是靠 session 狀態運作的多步驟
+# 表單（postcode -> 選地址 -> 設定 Uprn -> 送出），直接 GET 這個 URL（沒有事先走過
+# 搜尋流程）只會看到通用頁面骨架，沒有實際收運資訊。試過直接用 requests 模擬整個
+# 表單送出（多步驟、CSRF token、multipart/form-data）但 WAF 一律回 400 Bad Request，
+# 放棄這條路。
+#
+# 真正可用的是頁面背後呼叫的兩個獨立、不需要 session/CSRF 的 API：
+# 1. POST /api/AddressFinder?postcodeOrStreet=<postcode>&national=False
+#    回傳這個郵遞區號/街名底下所有地址，格式是 [{"Uprn": "...", "Title":
+#    "12, Example Road, AB1 2CD, London"}, ...]（注意門牌號碼後面有逗號，不是
+#    空格——"12 Example Road" 這種沒有逗號的字串直接比對不到任何結果）。
+# 2. POST /api/roundsinformation?item=<data-item>&uprn=<uprn>
+#    回傳一個 JSON 字串，內容是純粹的收運資訊 HTML 片段（不含地址，只有收運頻率/
+#    星期/下次收運日期），同一個 "find-your-collection-day-result" 頁面上有個
+#    <div class="js-find-collection-result" data-item={23423835-...}> 才找得到
+#    這個 item GUID（注意是裸的 {GUID} 格式，沒有用雙引號包起來，一般的
+#    attr="value" regex 抓不到）。這個 GUID 是頁面結構本身的固定值，不是個資，
+#    可以直接寫死。
+#
+# BIN_POSTCODE/BIN_ADDRESS_MATCH 是使用者的郵遞區號跟門牌/街名，屬於個資，放在
+# repository secret（這個 repo 是 public 的）。任何這個函式印出來的 debug 訊息都
+# 刻意不包含這兩個值本身或是 AddressFinder 回傳的實際地址清單——只印數量/布林值，
+# 避免哪天不小心把完整地址洩漏到這個公開 repo 的 Actions log 裡。roundsinformation
+# 回傳的收運時刻表文字本身不含地址，可以安心印出來。
+LEWISHAM_ADDRESS_FINDER_API_URL = "https://lewisham.gov.uk/api/AddressFinder"
+LEWISHAM_ROUNDS_INFO_API_URL = "https://lewisham.gov.uk/api/roundsinformation"
+LEWISHAM_BIN_RESULT_PAGE_URL = (
+    "https://lewisham.gov.uk/myservices/recycling-and-rubbish/your-bins/collection/find-your-collection-day-result"
+)
+LEWISHAM_BIN_DATA_ITEM = "{23423835-d2a6-41b1-9637-29e5e8cc2df7}"
+
+
+def _redact_bin_secrets(text):
+    """萬一哪個例外訊息（例如 requests 的錯誤裡包含完整請求 URL）不小心夾帶了
+    postcode/address，印之前先清掉，雙重保險。"""
+    out = text
+    for secret in (BIN_POSTCODE, BIN_ADDRESS_MATCH):
+        if secret:
+            out = re.sub(re.escape(secret), "[REDACTED]", out, flags=re.IGNORECASE)
+    return out
+
+
+def _get_lewisham_uprn(max_attempts=3):
+    house_number, street_name = BIN_ADDRESS_MATCH.split(maxsplit=1)
+    last_error = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            res = requests.post(
+                LEWISHAM_ADDRESS_FINDER_API_URL,
+                params={"postcodeOrStreet": BIN_POSTCODE, "national": "False"},
+                timeout=15,
+            )
+            res.raise_for_status()
+            addresses = res.json()
+            break
+        except requests.exceptions.RequestException as e:
+            last_error = e
+            print(f"Lewisham AddressFinder API 錯誤（第 {attempt}/{max_attempts} 次嘗試）: {_redact_bin_secrets(str(e))}")
+            if attempt < max_attempts:
+                time.sleep(3 * attempt)
+    else:
+        raise last_error
+
+    matches = [
+        a for a in addresses
+        if a.get("Title", "").strip().lower().startswith(house_number.lower() + ",")
+        and street_name.lower() in a.get("Title", "").lower()
+    ]
+    print(f"Lewisham 地址比對結果: {len(matches)} 筆符合（總共 {len(addresses)} 筆）")
+    if len(matches) != 1:
+        raise RuntimeError(f"預期剛好 1 筆符合的地址，實際找到 {len(matches)} 筆")
+    return matches[0]["Uprn"]
+
+
+def _get_lewisham_bin_schedule_html(uprn, max_attempts=3):
+    last_error = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            res = requests.post(
+                LEWISHAM_ROUNDS_INFO_API_URL,
+                params={"item": LEWISHAM_BIN_DATA_ITEM, "uprn": uprn},
+                headers={"Referer": LEWISHAM_BIN_RESULT_PAGE_URL},
+                timeout=15,
+            )
+            res.raise_for_status()
+            return res.json()  # API 回傳的是一個 JSON 字串，內容是 HTML 片段
+        except requests.exceptions.RequestException as e:
+            last_error = e
+            print(f"Lewisham roundsinformation API 錯誤（第 {attempt}/{max_attempts} 次嘗試）: {_redact_bin_secrets(str(e))}")
+            if attempt < max_attempts:
+                time.sleep(3 * attempt)
+    raise last_error
+
+
+def _format_lewisham_bin_schedule(html):
+    """把 roundsinformation 回傳的 HTML 片段轉成乾淨的多行文字（不含地址），
+    格式跟官網顯示的一樣，例如 "Food waste is collected WEEKLY on Thursday."。
+    捨棄開頭的 <h2> 標題（Telegram 訊息自己會有標題）跟結尾那段制式的
+    「如果以上資訊有誤請回報」文字，只留下三種垃圾類型的收集資訊。"""
+    html = html.split("</h2>")[-1]
+    html = html.split("<p>")[0]
+    text = re.sub(r"<[^>]+>", " ", html)
+    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"\.\s*", ".\n", text).strip()
+    return text
+
+
+def check_bin_collection():
+    """檢查 Lewisham 議會官網的垃圾/回收收運時間表。因為官網的
+    find-your-collection-day-result 頁面本身是靠 session 狀態運作（走過
+    postcode 搜尋 -> 選地址的流程才會顯示結果），改成直接呼叫頁面背後真正在用的
+    兩個 API（AddressFinder 查 Uprn、roundsinformation 查收運資訊），完全不需要
+    瀏覽器或 session。如果 BIN_POSTCODE/BIN_ADDRESS_MATCH 沒設定（還沒加這兩個
+    secret）或查詢失敗，回傳一個「請手動檢查」的訊息，而不是整個晨報失敗。"""
+    result = _check_bin_collection_impl()
+    print(f"Bin Collection Check 判斷結果: {result if result else '(查詢失敗，見上方錯誤訊息)'}")
+    return result
+
+
+def _check_bin_collection_impl():
+    if not BIN_POSTCODE or not BIN_ADDRESS_MATCH:
+        return (
+            "BIN_POSTCODE/BIN_ADDRESS_MATCH secrets 尚未設定。Check manually: "
+            f"[Lewisham bin collection]({LEWISHAM_BIN_RESULT_PAGE_URL})"
+        )
+    try:
+        uprn = _get_lewisham_uprn()
+        html = _get_lewisham_bin_schedule_html(uprn)
+        return _format_lewisham_bin_schedule(html)
+    except Exception as e:
+        print(f"Lewisham 垃圾收運查詢失敗: {_redact_bin_secrets(str(e))}")
+        return (
+            "couldn't check this week's bin collection schedule. Check manually: "
+            f"[Lewisham bin collection]({LEWISHAM_BIN_RESULT_PAGE_URL})"
+        )
+
+
 def send_telegram(msg, max_attempts=3):
     if not TG_BOT_TOKEN or not TG_CHAT_ID:
         raise RuntimeError("TG_BOT_TOKEN / TG_CHAT_ID 未設定，請確認 repository secrets。")
@@ -778,6 +920,16 @@ def send_full_briefing(now_local, force_office_check):
             f"\n🚨 *Strike Alert (tomorrow)*\n"
             f"{strike_status}\n"
         )
+
+    # 垃圾/回收收運時間表只在星期三檢查一次就好（食物廚餘跟回收是每週、一般垃圾
+    # 雙週，星期四收運，星期三提醒剛好來得及隔天放出垃圾桶）。
+    if now_local.weekday() == 2:  # 2 = Wednesday
+        bin_status = check_bin_collection()
+        if bin_status is not None:
+            briefing += (
+                f"\n🗑️ *Bin Collection*\n"
+                f"{bin_status}\n"
+            )
 
     briefing += "\n祝你有美好的一天！💪"
     send_telegram(briefing)

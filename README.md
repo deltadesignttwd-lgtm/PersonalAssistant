@@ -37,6 +37,11 @@ of the full briefing instead of waiting for the 07:00 run.
   - checks whether a tube/DLR/Overground/Elizabeth line/Tram strike is
     scheduled for *tomorrow* (see notes below for how, and an honest
     limitation on how far ahead this can actually warn)
+- **Wednesdays only:** Bin Collection - the Lewisham council's food
+  waste/recycling/refuse collection schedule for this address (collections
+  are on Thursdays, so Wednesday is the day before) - see notes below for
+  how this works without a browser session, and how it avoids leaking the
+  configured address into this (public) repo's logs
 
 **Monday-Friday, 17:30 BST/GMT** (`morning_briefing.py`, `MODE=evening`):
 
@@ -56,8 +61,8 @@ polled every 1-2 minutes by an external scheduler - see notes below):
 - Sending `/briefing` (or `briefing`, case-insensitive) from the configured
   Telegram chat triggers the exact same full briefing as the 07:00 run -
   the usual day-of-week sections (Office Route Check and 08:10 train check
-  Mon-Fri, Strike Alert every day) react to whatever day it actually is
-  when you send the command.
+  Mon-Fri, Strike Alert every day, Bin Collection on Wednesdays) react to
+  whatever day it actually is when you send the command.
 - Messages from any chat other than the configured one, or text that
   doesn't match a recognized command, are silently ignored.
 
@@ -69,6 +74,8 @@ Set under **Settings -> Secrets and variables -> Actions**:
 |---|---|
 | `TG_BOT_TOKEN` | Telegram bot token (from @BotFather) |
 | `TG_CHAT_ID` | Telegram chat ID to send messages to |
+| `BIN_POSTCODE` | Postcode to search for the Bin Collection check (e.g. `AB1 2CD`) |
+| `BIN_ADDRESS_MATCH` | House number + street name to pick out of the postcode's address list (e.g. `12 Example Road`) - matched against the format Lewisham's address API returns (see notes below). These live in secrets rather than the source code because this repo is public |
 
 ## Scheduling architecture - why there's no `schedule:` in the workflow files
 
@@ -250,6 +257,64 @@ briefing without waiting for the real cron-job.org poll interval.
   weekdays, and in `send_evening_update()` it's reported independently of
   the route check - a clear commute and a strike tomorrow aren't mutually
   exclusive, so both can and do show up (or not) on their own terms.
+
+## Notes on the bin collection check
+
+- Lewisham council's own "find your collection day" result page
+  (`/myservices/recycling-and-rubbish/your-bins/collection/find-your-collection-day-result`)
+  isn't a bookmarkable URL with a query string - it depends on server-side
+  session state set by an earlier multi-step form (enter postcode -> pick
+  your address from a dropdown -> submit). Fetching that URL fresh, with no
+  prior session, just returns the generic page shell with no collection
+  data in it.
+- Replaying the full multi-step form was tried and abandoned: it requires
+  an ASP.NET anti-forgery token plus a `multipart/form-data` POST with the
+  exact hidden field set from the page, and even after getting that part
+  right, the submission consistently came back `400 Bad Request` from
+  whatever's in front of the site (most likely a WAF, since the response
+  body is a bare, content-free "Bad Request").
+- The actual fix: the page's own JS bundle calls two separate, stateless
+  JSON APIs that don't need any of that -
+  - `POST /api/AddressFinder?postcodeOrStreet=<postcode>&national=False`
+    returns every address under that postcode/street as
+    `[{"Uprn": "...", "Title": "12, Example Road, AB1 2CD, London"}, ...]`.
+    Note the comma straight after the house number - matching on
+    `"12 Example Road"` (space, no comma) finds nothing; the code matches
+    by checking the title starts with `"<house number>,"` and contains the
+    street name.
+  - `POST /api/roundsinformation?item=<data-item>&uprn=<uprn>` returns a
+    JSON string containing exactly the HTML snippet the page would've shown
+    ("Food waste is collected WEEKLY on Thursday...", "Your next collection
+    date is DD/MM/YYYY."). No browser session or form submission needed at
+    all.
+  - `<data-item>` is a fixed Sitecore content-item GUID
+    (`{23423835-d2a6-41b1-9637-29e5e8cc2df7}`) read off a
+    `<div class="js-find-collection-result" data-item={...}>` element on the
+    result page - note the attribute isn't quoted (literal `{...}` braces,
+    no `"`), which is easy to miss with a naive `data-item="..."` regex.
+    This GUID is just page structure, not personal data, so it's hardcoded
+    rather than put in a secret.
+- `BIN_POSTCODE`/`BIN_ADDRESS_MATCH` hold the actual postcode and address,
+  since this repo is public - unlike everything else this script checks,
+  these two values identify where the user lives, so they're never
+  hardcoded in source and the code is deliberately careful about what it
+  prints to GitHub Actions' (public) logs:
+  - `_get_lewisham_uprn()` only ever prints match *counts*, never the
+    actual address list or which title matched.
+  - Any exception text that might echo back a request URL (and therefore
+    the postcode) is run through `_redact_bin_secrets()` before being
+    printed, replacing the literal secret values with `[REDACTED]`.
+  - The `roundsinformation` response itself is safe to print in full - it's
+    purely collection-day/frequency text with no address in it - so
+    `check_bin_collection()`'s result is logged normally like every other
+    check.
+- If the secrets aren't set, or either API call fails after retries, the
+  check falls back to a "check manually" message with a link to the result
+  page, rather than silently skipping the section - unlike the strike
+  check, there's no "try again at the next scheduled run" safety net here
+  since this only runs once a week.
+- Only checked on Wednesdays (`now_local.weekday() == 2`), since collection
+  day is Thursday and the point is a heads-up the day before.
 
 ## Notes on the Telegram on-demand briefing command
 
