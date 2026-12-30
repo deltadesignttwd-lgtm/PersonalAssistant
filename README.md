@@ -301,9 +301,17 @@ briefing without waiting for the real cron-job.org poll interval.
   prints to GitHub Actions' (public) logs:
   - `_get_lewisham_uprn()` only ever prints match *counts*, never the
     actual address list or which title matched.
-  - Any exception text that might echo back a request URL (and therefore
-    the postcode) is run through `_redact_bin_secrets()` before being
-    printed, replacing the literal secret values with `[REDACTED]`.
+  - Request failures never print `str(e)` at all. An earlier version tried
+    to regex-redact the postcode out of exception text before printing it,
+    but `requests`' own error messages (both `HTTPError` and connection
+    errors) echo back the full request URL with the postcode URL-encoded
+    (` ` as `+` or `%20`), and that one real run showed the regex doesn't
+    reliably catch every encoding - it leaked the real postcode into a
+    (public) Actions log once, which had to be deleted via the API
+    afterwards. `_safe_bin_error_summary()` replaces that entirely: it
+    prints only the exception's type name and, if present, the HTTP status
+    code - never anything derived from the request itself, so there's
+    nothing left for an encoding quirk to smuggle through.
   - The `roundsinformation` response itself is safe to print in full - it's
     purely collection-day/frequency text with no address in it - so
     `check_bin_collection()`'s result is logged normally like every other
