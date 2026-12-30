@@ -449,7 +449,23 @@ briefing without waiting for the real cron-job.org poll interval.
   the one service, so `_find_matching_journey()` still picks out the entry
   whose `temporalData.departure.scheduleAdvertised` (the public-timetable
   departure time, now ISO 8601 instead of an `"HHMM"` string) matches
-  exactly. From there, `temporalData.departure.isCancelled` means
+  exactly. **Another gotcha found the hard way:** these ISO 8601 strings
+  (`scheduleAdvertised`, `realtimeForecast`) have no timezone suffix at
+  all (e.g. `"2026-12-31T08:10:00"`), but they're UK local wall-clock time
+  (the GBTT convention), not UTC - the first version of this code reused
+  this script's existing `_parse_iso()` helper (built for other APIs that
+  do return `"...Z"` UTC timestamps) and converted the query's own
+  `timeFrom` to UTC before sending, both wrong assumptions here. Because
+  December happens to be GMT (UTC+0), the numbers lined up and it looked
+  like it was working - a matching service was actually coming back from
+  the API, but Python's `==` between a naive and a timezone-aware
+  `datetime` just silently returns `False` (no exception), so
+  `_find_matching_journey()` reported no match even though the exact
+  train was right there in the response. This would have broken outright
+  every BST season. Fixed with a dedicated `_parse_rtt_local_datetime()`
+  that does no timezone conversion at all, used consistently for both the
+  query's `timeFrom` and for parsing the response.
+  From there, `temporalData.departure.isCancelled` means
   cancelled, with the `reasons[]` entry whose `type` is `"CANCEL"` giving
   the reason text shown. The API's own lateness field
   (`realtimeAdvertisedLateness`) is documented as only populated once the
@@ -464,7 +480,13 @@ briefing without waiting for the real cron-job.org poll interval.
   script; if the API is unreachable, the `RTT_API_TOKEN` secret isn't set,
   or this exact departure time isn't found in the results, it falls back
   to a manual-check link to the live journey planner rather than failing
-  silently.
+  silently. **Maintenance note:** the `RTT_API_TOKEN` refresh token is
+  only valid for about 14 days, after which every query 401s - there's no
+  way to auto-renew this (it requires going back to `api-portal.rtt.io`
+  and generating a new one, then updating the secret). When this happens,
+  the check's fallback message specifically calls out "RTT_API_TOKEN may
+  have expired" (rather than the generic "couldn't check this train") so
+  it's immediately diagnosable without digging through Actions logs.
 - **2026-10-08 bug and fix - relevance logic for the office/home route
   checks.** `_get_tfl_line_disruptions()` now returns structured
   `{"line", "severity", "reason"}` dicts (using TfL's own
