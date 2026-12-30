@@ -1035,6 +1035,24 @@ def send_evening_update(now_local):
     send_telegram("\n\n".join(msg_parts))
 
 
+RTT_API_PORTAL_URL = "https://api-portal.rtt.io"
+
+
+def send_rtt_token_reminder():
+    """RTT_API_TOKEN（Realtime Trains 的 refresh token，08:10 列車檢查在用的）大約
+    14 天就會過期，而且沒有自動更新的辦法，只能定期提醒自己去 api-portal.rtt.io
+    重新產生一個新的、更新 repository secret。跟其他檢查不一樣，這個不是「有問題
+    才發」——它是固定排程（每 14 天由外部排程器觸發一次），每次觸發都會發送。"""
+    send_telegram(
+        f"🔑 *RTT API Token Reminder*\n"
+        f"Time to regenerate the Realtime Trains API token used by the 08:10 train "
+        f"check - refresh tokens expire after about 14 days and there's no "
+        f"auto-renewal.\n\n"
+        f"1. Go to [api-portal.rtt.io]({RTT_API_PORTAL_URL}) and generate a new token\n"
+        f"2. Update the `RTT_API_TOKEN` repository secret with it"
+    )
+
+
 def main():
     # 手動測試用：可透過 SIMULATED_NOW（ISO 格式，例如 2026-09-29T07:00:00）
     # 模擬「現在」是哪一天/幾點，藉此測試平日/週末專屬區塊在正確條件下的內容，
@@ -1051,6 +1069,8 @@ def main():
         send_evening_update(now_local)
     elif mode == "poll_commands":
         poll_telegram_commands(now_local)
+    elif mode == "rtt_token_reminder":
+        send_rtt_token_reminder()
     else:
         send_full_briefing(now_local, force_office_check)
 
