@@ -485,6 +485,21 @@ def check_office_route_disruption():
         )
 
 
+RTT_API_TOKEN_URL = "https://data.rtt.io/api/get_access_token"
+
+
+def _get_rtt_access_token():
+    """RTT_API_TOKEN（從 api-portal.rtt.io 拿到的）其實是一個長效的 refresh token，
+    不能直接拿去查 /gb-nr/location（實測會得到 401 "Invalid or expired token"）——
+    要先用它當 Bearer 換一個短效（實測約 20 分鐘）的 access token，查詢時用換到的
+    這個 token 才行。"""
+    res = requests.get(
+        RTT_API_TOKEN_URL, headers={"Authorization": f"Bearer {RTT_API_TOKEN}"}, timeout=15,
+    )
+    res.raise_for_status()
+    return res.json()["token"]
+
+
 def _query_rtt_journeys(origin_crs, destination_crs, departure_local, max_attempts=3):
     """呼叫 Realtime Trains 新一代 API 的 /gb-nr/location：查詢從 origin_crs 出發、
     之後會停靠 destination_crs 的班次清單。timeFrom/timeWindow 把查詢範圍縮小到目標
@@ -498,10 +513,11 @@ def _query_rtt_journeys(origin_crs, destination_crs, departure_local, max_attemp
         "timeFrom": window_start.strftime("%Y-%m-%dT%H:%MZ"),
         "timeWindow": 30,
     }
-    headers = {"Authorization": f"Bearer {RTT_API_TOKEN}"}
     last_error = None
     for attempt in range(1, max_attempts + 1):
         try:
+            access_token = _get_rtt_access_token()
+            headers = {"Authorization": f"Bearer {access_token}"}
             res = requests.get(RTT_API_SEARCH_URL, params=params, headers=headers, timeout=15)
             if res.status_code == 204:  # 204 = 這個時間範圍內沒有任何班次
                 return []
@@ -510,20 +526,6 @@ def _query_rtt_journeys(origin_crs, destination_crs, departure_local, max_attemp
         except requests.exceptions.RequestException as e:
             last_error = e
             print(f"Realtime Trains API 錯誤（第 {attempt}/{max_attempts} 次嘗試）: {e}")
-            if e.response is not None:
-                print(f"DEBUG response body: {e.response.text[:500]!r}")
-                if attempt == 1:
-                    try:
-                        tok_res = requests.get(
-                            "https://data.rtt.io/api/get_access_token",
-                            headers=headers, timeout=15,
-                        )
-                        body = tok_res.json() if tok_res.ok else tok_res.text[:300]
-                        if isinstance(body, dict):
-                            body.pop("token", None)
-                        print(f"DEBUG get_access_token: status={tok_res.status_code} body={body!r}")
-                    except Exception as tok_e:
-                        print(f"DEBUG get_access_token call failed: {tok_e}")
             if attempt < max_attempts:
                 time.sleep(3 * attempt)
     raise last_error
