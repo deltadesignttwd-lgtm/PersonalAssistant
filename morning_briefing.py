@@ -479,6 +479,19 @@ def check_office_route_disruption():
         )
 
 
+# 沒有自訂 User-Agent/Origin 的話，requests 預設送出的 "python-requests/x.x" 會被擋
+# （journey-planner API 回 403，跟 Lewisham 那個 bug 是同一種成因）。用一般瀏覽器的 UA，
+# 並補上 Origin/Referer 模擬從 journey-planner 頁面發出的請求。
+_NATIONALRAIL_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Origin": "https://www.nationalrail.co.uk",
+    "Referer": NATIONALRAIL_JOURNEY_PLANNER_URL,
+}
+
+
 def _query_nationalrail_journeys(origin_crs, destination_crs, departure_local, max_attempts=3):
     """呼叫 jpservices.nationalrail.co.uk/journey-planner，取得指定出發時間附近的即時
     班次清單（實測一次會回傳目標時間前後共約 10 班，不是只有剛好那一班）。
@@ -499,7 +512,9 @@ def _query_nationalrail_journeys(origin_crs, destination_crs, departure_local, m
     last_error = None
     for attempt in range(1, max_attempts + 1):
         try:
-            res = requests.post(NATIONALRAIL_JOURNEY_API_URL, json=payload, timeout=15)
+            res = requests.post(
+                NATIONALRAIL_JOURNEY_API_URL, json=payload, headers=_NATIONALRAIL_HEADERS, timeout=15,
+            )
             res.raise_for_status()
             return res.json().get("outwardJourneys", [])
         except requests.exceptions.RequestException as e:
