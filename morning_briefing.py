@@ -338,13 +338,16 @@ def _check_tube_strikes_impl(now_local):
 # nationalrail.co.uk 的 journey planner 頁面背後呼叫的
 # jpservices.nationalrail.co.uk/journey-planner 原本是個一般公開、不需登入的 JSON API，
 # 後來被 Cloudflare 的互動式 JS challenge（"Attention Required!" 頁面）擋下——純
-# requests.post() 不管帶什麼 header 都無法通過這種驗證（需要真的執行瀏覽器 JS），
-# 2026-12 確認這條路已經走不通。改用 Realtime Trains 官方的 Pull API（api.rtt.io），
-# 需要免費註冊帳號、用 HTTP Basic Auth 呼叫——注意是帳號頁面上的「API Auth
-# Credentials」，不是登入網站用的帳號密碼。
-RTT_API_SEARCH_URL = "https://api.rtt.io/api/v1/json/search"
-RTT_API_USERNAME = os.environ.get("RTT_API_USERNAME", "")
-RTT_API_PASSWORD = os.environ.get("RTT_API_PASSWORD", "")
+# requests.post() 不管帶什麼 header 都無法通過這種驗證（需要真的執行瀏覽器 JS）。
+# 改用的第一個替代方案 Realtime Trains 舊版 Pull API（api.rtt.io，HTTP Basic Auth）
+# 也走不通：2026-12 底該 API 直接整個關閉了（每個請求都回傳 418 "I'm a Teapot"，
+# RTT 官方拿這個玩笑狀態碼當作「這個 API 已停用」的訊號）。RTT 已經整個遷移到新一代
+# API（data.rtt.io），用 Bearer token 認證（Authorization: Bearer <token>），
+# token 要在 api-portal.rtt.io 申請帳號後取得（跟網站登入帳密是兩回事）。查詢的端點
+# 是 /gb-nr/location（GB National Rail 專用），用 code 帶出發站、filterTo 帶目的站，
+# timeFrom/timeWindow 限定查詢時間範圍。
+RTT_API_SEARCH_URL = "https://data.rtt.io/gb-nr/location"
+RTT_API_TOKEN = os.environ.get("RTT_API_TOKEN", "")
 NATIONALRAIL_JOURNEY_PLANNER_URL = (
     "https://www.nationalrail.co.uk/journey-planner/?type=single&origin=LEW&destination=CHX"
 )
@@ -483,17 +486,25 @@ def check_office_route_disruption():
 
 
 def _query_rtt_journeys(origin_crs, destination_crs, departure_local, max_attempts=3):
-    """呼叫 Realtime Trains 的 Pull API：/json/search/{from}/to/{to}/{yyyy}/{mm}/{dd}/{hhmm}。
-    實測這個 endpoint 回傳的是以查詢時間為中心、前後一段時間內的所有班次清單（不是只有
-    剛好那一班），所以呼叫端仍要自己從清單裡用 _find_matching_journey() 找出目標班次。"""
-    url = (
-        f"{RTT_API_SEARCH_URL}/{origin_crs}/to/{destination_crs}/"
-        f"{departure_local:%Y}/{departure_local:%m}/{departure_local:%d}/{departure_local:%H%M}"
-    )
+    """呼叫 Realtime Trains 新一代 API 的 /gb-nr/location：查詢從 origin_crs 出發、
+    之後會停靠 destination_crs 的班次清單。timeFrom/timeWindow 把查詢範圍縮小到目標
+    時間前後各 15 分鐘（而不是抓一整天的時刻表），實測一樣會回傳這個範圍內的所有班次
+    （不是只有剛好那一班），所以呼叫端仍要自己從清單裡用 _find_matching_journey() 找出
+    目標班次。"""
+    window_start = (departure_local - timedelta(minutes=15)).astimezone(timezone.utc)
+    params = {
+        "code": origin_crs,
+        "filterTo": destination_crs,
+        "timeFrom": window_start.strftime("%Y-%m-%dT%H:%MZ"),
+        "timeWindow": 30,
+    }
+    headers = {"Authorization": f"Bearer {RTT_API_TOKEN}"}
     last_error = None
     for attempt in range(1, max_attempts + 1):
         try:
-            res = requests.get(url, auth=(RTT_API_USERNAME, RTT_API_PASSWORD), timeout=15)
+            res = requests.get(RTT_API_SEARCH_URL, params=params, headers=headers, timeout=15)
+            if res.status_code == 204:  # 204 = 這個時間範圍內沒有任何班次
+                return []
             res.raise_for_status()
             return res.json().get("services") or []
         except requests.exceptions.RequestException as e:
@@ -505,11 +516,18 @@ def _query_rtt_journeys(origin_crs, destination_crs, departure_local, max_attemp
 
 
 def _find_matching_journey(journeys, departure_local):
-    """從回傳的班次清單中找出 locationDetail.gbttBookedDeparture（公開時刻表表定出發
-    時間，"HHMM" 字串）剛好等於目標時間的那一班。"""
-    target_hhmm = f"{departure_local:%H%M}"
+    """從回傳的班次清單中找出 temporalData.departure.scheduleAdvertised（GBTT 公開
+    時刻表表定出發時間，ISO 8601 格式）剛好等於目標時間的那一班。"""
+    target_utc = departure_local.astimezone(timezone.utc).replace(second=0, microsecond=0)
     for journey in journeys:
-        if journey.get("locationDetail", {}).get("gbttBookedDeparture") == target_hhmm:
+        scheduled = journey.get("temporalData", {}).get("departure", {}).get("scheduleAdvertised")
+        if not scheduled:
+            continue
+        try:
+            scheduled_dt = _parse_iso(scheduled)
+        except ValueError:
+            continue
+        if scheduled_dt == target_utc:
             return journey
     return None
 
@@ -529,9 +547,9 @@ def _check_morning_train_status_impl(now_local):
         hour=MORNING_TRAIN_DEPARTURE_HOUR, minute=MORNING_TRAIN_DEPARTURE_MINUTE,
         second=0, microsecond=0,
     )
-    if not RTT_API_USERNAME or not RTT_API_PASSWORD:
+    if not RTT_API_TOKEN:
         return (
-            "RTT_API_USERNAME/RTT_API_PASSWORD secrets not set up yet. Check manually: "
+            "RTT_API_TOKEN secret not set up yet. Check manually: "
             f"[National Rail]({NATIONALRAIL_JOURNEY_PLANNER_URL})"
         )
     try:
@@ -552,28 +570,43 @@ def _check_morning_train_status_impl(now_local):
             f"[National Rail]({NATIONALRAIL_JOURNEY_PLANNER_URL})"
         )
 
-    location = journey.get("locationDetail", {})
-    # 取消有兩種來源：service 層級的 plannedCancel（提早公告的取消），或是
-    # locationDetail.cancelReasonCode（這班車在這一站被取消，可能是臨時的）。
-    is_cancelled = bool(journey.get("plannedCancel")) or bool(location.get("cancelReasonCode"))
-    try:
-        delay = int(location.get("realtimeGbttDepartureLateness") or 0)
-    except (TypeError, ValueError):
-        delay = 0
+    departure = journey.get("temporalData", {}).get("departure", {})
+    is_cancelled = bool(departure.get("isCancelled"))
+
+    # realtimeAdvertisedLateness 只有在列車已經實際出發後才會有值（規格文件明確寫
+    # 這點），但這個檢查是在 07:00 跑、查 08:10 的車，車根本還沒開——所以延誤分鐘數
+    # 自己用「目前預估出發時間 - 表定出發時間」算，而不是依賴那個欄位。
+    delay = 0
+    if not is_cancelled:
+        scheduled = departure.get("scheduleAdvertised")
+        forecast = departure.get("realtimeForecast")
+        if scheduled and forecast:
+            try:
+                delay = round((_parse_iso(forecast) - _parse_iso(scheduled)).total_seconds() / 60)
+            except ValueError:
+                delay = 0
+
     is_disrupted = is_cancelled or delay > 0
     if not is_disrupted:
         return None
 
+    reasons = journey.get("reasons") or []
     if is_cancelled:
         status_bits = ["status: CANCELLED"]
-        reason = location.get("cancelReasonLongText") or location.get("cancelReasonShortText")
+        reason = next(
+            (r.get("longText") or r.get("shortText") for r in reasons if r.get("type") == "CANCEL"),
+            None,
+        )
         if reason:
             status_bits.append(reason)
     else:
         status_bits = [f"delay: {delay} min"]
-        realtime_dep = location.get("realtimeDeparture")  # "HHMM" 字串，已經是本地時間
-        if realtime_dep and len(realtime_dep) == 4:
-            status_bits.append(f"now expected {realtime_dep[:2]}:{realtime_dep[2:]}")
+        forecast = departure.get("realtimeForecast")
+        if forecast:
+            try:
+                status_bits.append(f"now expected {_parse_iso(forecast).astimezone(LOCAL_TZ).strftime('%H:%M')}")
+            except ValueError:
+                pass
 
     return "🔴 " + ", ".join(status_bits)
 

@@ -30,8 +30,7 @@ jobs:
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           BIN_POSTCODE: ${{ secrets.BIN_POSTCODE }}
           BIN_ADDRESS_MATCH: ${{ secrets.BIN_ADDRESS_MATCH }}
-          RTT_API_USERNAME: ${{ secrets.RTT_API_USERNAME }}
-          RTT_API_PASSWORD: ${{ secrets.RTT_API_PASSWORD }}
+          RTT_API_TOKEN: ${{ secrets.RTT_API_TOKEN }}
           MODE: poll_commands
         run: python morning_briefing.py
 
