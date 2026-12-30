@@ -3,11 +3,11 @@ import re
 import requests
 
 BASE = "https://lewisham.gov.uk"
+COLLECTION_PAGE_URL = f"{BASE}/myservices/recycling-and-rubbish/your-bins/collection"
 
 POSTCODE = os.environ["BIN_POSTCODE"]
 ADDRESS_MATCH = os.environ["BIN_ADDRESS_MATCH"]
-parts = ADDRESS_MATCH.split(maxsplit=1)
-HOUSE_NUMBER, STREET_NAME = parts[0], parts[1]
+HOUSE_NUMBER, STREET_NAME = ADDRESS_MATCH.split(maxsplit=1)
 
 HEADERS = {
     "User-Agent": (
@@ -27,46 +27,54 @@ def redact(text):
 session = requests.Session()
 session.headers.update(HEADERS)
 
-PAGE_CANDIDATES = [
-    "/myservices/recycling-and-rubbish/your-bins/collection",
-    "/myservices/recycling-and-rubbish/your-bins",
-    "/",
-]
-data_item = None
-data_item_page = None
-for path in PAGE_CANDIDATES:
-    r = session.get(BASE + path, timeout=20)
-    has_class = "js-find-collection-result" in r.text
-    print(f"{path}: status={r.status_code} has_js-find-collection-result={has_class}")
-    if has_class:
-        m = re.search(r'class="[^"]*js-find-collection-result[^"]*"[^>]*data-item="([^"]*)"', r.text)
-        if not m:
-            m = re.search(r'data-item="([^"]*)"[^>]*class="[^"]*js-find-collection-result', r.text)
-        if m:
-            data_item = m.group(1)
-            data_item_page = path
-            print("  -> data-item found:", data_item)
-            break
+res = session.get(COLLECTION_PAGE_URL, timeout=20)
+text = res.text
+
+form_match = re.search(r'<form[^>]*data-sc-fxb="([^"]+)"[^>]*action="([^"]*)"[^>]*>', text)
+action = form_match.group(2).replace("&amp;", "&") if form_match else None
+print("Form action:", action)
+
+forms = re.findall(r'<form[^>]*>.*?</form>', text, re.DOTALL)
+target_form = next((f for f in forms if "Uprn" in f or "data-sc-field-name=\"Uprn\"" in f), None)
+
+hidden_inputs = re.findall(r'<input[^>]*type="hidden"[^>]*>', target_form)
+payload = {}
+for inp in hidden_inputs:
+    name_m = re.search(r'name="([^"]*)"', inp)
+    value_m = re.search(r'value="([^"]*)"', inp)
+    if name_m:
+        payload[name_m.group(1)] = value_m.group(1) if value_m else ""
+
+uprn_field_name = re.search(r'name="(fxb\.[^"]*\.Fields\[[^\]]*\]\.Value)"', target_form).group(1)
+submit_button = re.search(r'<input value="([^"]*)" type="submit"[^>]*name="([^"]*)"', target_form)
+submit_value, submit_name = submit_button.group(1), submit_button.group(2)
+
+print("Hidden field count:", len(payload))
+print("Uprn field name found:", bool(uprn_field_name))
+print("Submit button name/value found:", bool(submit_button))
 
 r1 = session.post(f"{BASE}/api/AddressFinder", params={"postcodeOrStreet": POSTCODE, "national": "False"}, timeout=20)
 addresses = r1.json()
-print("\nAddressFinder: total addresses:", len(addresses))
-
 matches = [
     a for a in addresses
     if a.get("Title", "").strip().lower().startswith(HOUSE_NUMBER.lower() + ",")
     and STREET_NAME.lower() in a.get("Title", "").lower()
 ]
-print("Matches with house-number+comma logic:", len(matches))
-for a in matches:
-    print("  matched title (redacted):", redact(a.get("Title", "")))
+print("Address matches:", len(matches))
 
-if len(matches) == 1 and data_item:
-    uprn = matches[0]["Uprn"]
-    print(f"\nCalling /api/roundsinformation on page {data_item_page} with item={data_item}")
-    r2 = session.post(f"{BASE}/api/roundsinformation", params={"item": data_item, "uprn": uprn}, timeout=20)
-    print("roundsinformation STATUS:", r2.status_code)
-    print("roundsinformation BODY (redacted):")
-    print(redact(r2.text))
+if len(matches) != 1:
+    print("Aborting - need exactly 1 match")
 else:
-    print("\nNot calling roundsinformation - matches != 1 or no data-item found on any candidate page.")
+    uprn = matches[0]["Uprn"]
+    payload[uprn_field_name] = uprn
+    payload[submit_name] = submit_value
+
+    ajax_headers = {
+        "X-Requested-With": "XMLHttpRequest",
+        "Referer": COLLECTION_PAGE_URL,
+    }
+    r2 = session.post(f"{BASE}{action}", data=payload, headers=ajax_headers, timeout=20)
+    print("\nForm submit STATUS:", r2.status_code)
+    print("Form submit response length:", len(r2.text))
+    print("Form submit response (redacted):")
+    print(redact(r2.text)[:6000])
