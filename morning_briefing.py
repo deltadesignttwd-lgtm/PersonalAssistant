@@ -520,9 +520,6 @@ def _query_nationalrail_journeys(origin_crs, destination_crs, departure_local, m
         except requests.exceptions.RequestException as e:
             last_error = e
             print(f"National Rail journey API 錯誤（第 {attempt}/{max_attempts} 次嘗試）: {e}")
-            if e.response is not None:
-                print(f"DEBUG response headers: {dict(e.response.headers)}")
-                print(f"DEBUG response body: {e.response.text[:500]!r}")
             if attempt < max_attempts:
                 time.sleep(3 * attempt)
     raise last_error
