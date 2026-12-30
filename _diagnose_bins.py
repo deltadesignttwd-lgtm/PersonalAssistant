@@ -7,6 +7,8 @@ COLLECTION_PAGE_URL = f"{BASE}/myservices/recycling-and-rubbish/your-bins/collec
 
 POSTCODE = os.environ["BIN_POSTCODE"]
 ADDRESS_MATCH = os.environ["BIN_ADDRESS_MATCH"]
+# 街名部分（去掉門牌號碼）用來做比對，但不把完整門牌號碼印出來
+STREET_ONLY = " ".join(ADDRESS_MATCH.split()[1:]) if ADDRESS_MATCH.split()[0].isdigit() else ADDRESS_MATCH
 
 HEADERS = {
     "User-Agent": (
@@ -16,13 +18,12 @@ HEADERS = {
 }
 
 
-def redact(text):
-    """保險起見：把 postcode/address 的文字從任何要印出來的字串中清掉，就算
-    GitHub 自己的 secret masking 沒抓到（例如大小寫不同、或是從 API 回應裡
-    間接組出來的文字），也不會真的印到這個公開 repo 的 log 裡。"""
-    out = text
+def safe_preview(text):
+    """把數字全部換成 #（藏住確切門牌號碼），並把完整 postcode/address 字串也
+    清掉，只留下格式結構可以看。"""
+    out = re.sub(r"\d", "#", text)
     for secret in (POSTCODE, ADDRESS_MATCH):
-        out = re.sub(re.escape(secret), "[REDACTED]", out, flags=re.IGNORECASE)
+        out = re.sub(re.escape(re.sub(r"\d", "#", secret)), "[REDACTED]", out, flags=re.IGNORECASE)
     return out
 
 
@@ -32,30 +33,24 @@ session.headers.update(HEADERS)
 res = session.get(COLLECTION_PAGE_URL, timeout=20)
 print("Collection page STATUS:", res.status_code)
 
-data_item_match = re.search(r'js-find-collection-result"\s+data-item="([^"]*)"', res.text)
-if not data_item_match:
-    data_item_match = re.search(r'data-item="([^"]*)"\s+class="[^"]*js-find-collection-result', res.text)
-print("data-item found:", bool(data_item_match))
+idx = res.text.find("js-find-collection-result")
+print("\nRaw context around js-find-collection-result (static page content, not personal):")
+print(res.text[max(0, idx-200):idx+200])
 
 r1 = session.post(f"{BASE}/api/AddressFinder", params={"postcodeOrStreet": POSTCODE, "national": "False"}, timeout=20)
-print("AddressFinder STATUS:", r1.status_code)
-try:
-    addresses = r1.json()
-    print("Number of addresses returned:", len(addresses))
-except Exception as e:
-    print("Could not parse AddressFinder JSON:", e)
-    addresses = []
+print("\nAddressFinder STATUS:", r1.status_code)
+addresses = r1.json()
+print("Number of addresses returned:", len(addresses))
 
-matches = [a for a in addresses if ADDRESS_MATCH.lower() in a.get("Title", "").lower()]
-print("Number of matches for configured address:", len(matches))
+titles = [a.get("Title", "") for a in addresses]
+street_only_matches = [t for t in titles if STREET_ONLY.lower() in t.lower()]
+print(f"Titles containing street name only ({len(street_only_matches)} of {len(titles)}):")
+for t in street_only_matches[:8]:
+    print("  -", safe_preview(t))
 
-if len(matches) == 1 and data_item_match:
-    uprn = matches[0]["Uprn"]
-    item = data_item_match.group(1)
-    print("Exactly one match found - proceeding to roundsinformation")
-    r2 = session.post(f"{BASE}/api/roundsinformation", params={"item": item, "uprn": uprn}, timeout=20)
-    print("roundsinformation STATUS:", r2.status_code)
-    print("roundsinformation BODY (redacted):")
-    print(redact(r2.text))
-else:
-    print("Skipping roundsinformation call - matches count was not exactly 1, or data-item missing.")
+exact_matches = [t for t in titles if ADDRESS_MATCH.lower() in t.lower()]
+print("\nExact full-string matches:", len(exact_matches))
+
+print("\nFirst 5 titles overall (digits masked):")
+for t in titles[:5]:
+    print("  -", safe_preview(t))
